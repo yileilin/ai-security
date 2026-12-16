@@ -1466,5 +1466,184 @@ class TestCloudRunLauncherStop(unittest.TestCase):
     mock_client.cancel.assert_called_once()
 
 
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+class TestCloudRunLauncherPathContainment(unittest.TestCase):
+  """Tests path containment in CloudRunLauncher.run_isolated and run."""
+
+  def test_run_isolated_rejects_input_output_and_arg_path_traversal(self):
+    """Verifies run_isolated rejects traversal and absolute paths in input_files, output_file, and /out args."""
+    import tempfile  # pylint: disable=g-import-not-at-top
+
+    mock_client = MagicMock()
+    launcher = CloudRunLauncher(client=mock_client)
+
+    with tempfile.TemporaryDirectory() as src_ws, tempfile.TemporaryDirectory() as temp_root:
+      bad_tasks = [
+          ParallelTask(
+              key="bad-in-rel",
+              command="fix",
+              input_files={"../escaped.sarif": b"pwn"},
+          ),
+          ParallelTask(
+              key="bad-in-abs",
+              command="fix",
+              input_files={os.path.join(temp_root, "abs.sarif"): b"pwn"},
+          ),
+          ParallelTask(
+              key="bad-in-backslash",
+              command="fix",
+              input_files={"sub\\..\\escaped.sarif": b"pwn"},
+          ),
+          ParallelTask(
+              key="bad-out-rel",
+              command="fix",
+              output_file="../secret.txt",
+          ),
+          ParallelTask(
+              key="bad-out-abs",
+              command="fix",
+              output_file="/etc/passwd",
+          ),
+          ParallelTask(
+              key="bad-arg-rel",
+              command="fix",
+              args=["--finding", "/out/../secret.sarif"],
+          ),
+          ParallelTask(
+              key="bad-arg-eq-rel",
+              command="fix",
+              args=["--finding=/out/../secret.sarif"],
+          ),
+          ParallelTask(
+              key="bad-arg-empty",
+              command="fix",
+              args=["--finding", "/out/"],
+          ),
+      ]
+      for task in bad_tasks:
+        with self.subTest(task_key=task.key):
+          res = launcher.run_isolated(
+              task, src_workspace=src_ws, temp_root=temp_root
+          )
+          self.assertFalse(res.ok)
+          self.assertIn("Could not stage task folder", res.error)
+      mock_client.run.assert_not_called()
+      self.assertFalse(os.path.exists(os.path.join(temp_root, "abs.sarif")))
+
+  def test_run_isolated_rejects_output_symlink_and_symlinked_parent(self):
+    """Verifies run_isolated refuses to follow leaf or parent symlinks planted in out_dir."""
+    import tempfile  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as src_ws, tempfile.TemporaryDirectory() as temp_root:
+      outside_dir = os.path.join(temp_root, "outside")
+      os.makedirs(outside_dir)
+      secret_file = os.path.join(outside_dir, "secret.diff")
+      with open(secret_file, "wb") as f:
+        f.write(b"TOP_SECRET")
+
+      # Case 1: leaf symlink at output_file
+      mock_client = MagicMock()
+
+      def fake_run_leaf_link(command, args, log_level="info", timeout_seconds=3600):
+        del command, log_level, timeout_seconds
+        out_dir = args[args.index("--out") + 1]
+        os.symlink(secret_file, os.path.join(out_dir, "finding.diff"))
+        return MagicMock(status="SUCCESS", exit_code=0, stdout=b"fallback")
+
+      mock_client.run.side_effect = fake_run_leaf_link
+      launcher = CloudRunLauncher(client=mock_client)
+      res_leaf = launcher.run_isolated(
+          ParallelTask(
+              key="leaf-sym",
+              command="fix",
+              args=["--out", "/out"],
+              output_file="finding.diff",
+          ),
+          src_workspace=src_ws,
+          temp_root=temp_root,
+      )
+      self.assertFalse(res_leaf.ok)
+      self.assertEqual(res_leaf.output, b"")
+      self.assertIn("Unsafe output file path", res_leaf.error)
+
+      # Case 2: symlinked parent directory inside out_dir
+      def fake_run_parent_link(command, args, log_level="info", timeout_seconds=3600):
+        del command, log_level, timeout_seconds
+        out_dir = args[args.index("--out") + 1]
+        os.symlink(outside_dir, os.path.join(out_dir, "sub"))
+        return MagicMock(status="SUCCESS", exit_code=0, stdout=b"fallback")
+
+      mock_client.run.side_effect = fake_run_parent_link
+      res_parent = launcher.run_isolated(
+          ParallelTask(
+              key="parent-sym",
+              command="fix",
+              args=["--out", "/out"],
+              output_file="sub/secret.diff",
+          ),
+          src_workspace=src_ws,
+          temp_root=temp_root,
+      )
+      self.assertFalse(res_parent.ok)
+      self.assertEqual(res_parent.output, b"")
+      self.assertIn("Unsafe output file path", res_parent.error)
+
+  def test_run_isolated_succeeds_under_symlinked_temp_root(self):
+    """Verifies legitimate nested input/output paths succeed when temp_root is symlinked."""
+    import tempfile  # pylint: disable=g-import-not-at-top
+
+    mock_client = MagicMock()
+    diff_bytes = b"--- a/f.py\n+++ b/f.py\n"
+
+    def fake_run(command, args, log_level="info", timeout_seconds=3600):
+      del command, log_level, timeout_seconds
+      out_dir = args[args.index("--out") + 1]
+      finding_path = args[args.index("--finding") + 1]
+      self.assertTrue(os.path.isfile(finding_path))
+      os.makedirs(os.path.join(out_dir, "nested"), exist_ok=True)
+      with open(os.path.join(out_dir, "nested", "out.diff"), "wb") as f:
+        f.write(diff_bytes)
+      return MagicMock(status="SUCCESS", exit_code=0, stdout=b"")
+
+    mock_client.run.side_effect = fake_run
+    launcher = CloudRunLauncher(client=mock_client)
+
+    with tempfile.TemporaryDirectory() as tmp:
+      src_ws = os.path.join(tmp, "ws")
+      real_tmp = os.path.join(tmp, "real_tmp")
+      link_tmp = os.path.join(tmp, "link_tmp")
+      os.makedirs(src_ws)
+      os.makedirs(real_tmp)
+      os.symlink(real_tmp, link_tmp)
+
+      res = launcher.run_isolated(
+          ParallelTask(
+              key="ok-symlink-root",
+              command="fix",
+              args=["--finding", "/out/in/f.sarif", "--out", "/out"],
+              input_files={"in/f.sarif": b"{}"},
+              output_file="nested/out.diff",
+          ),
+          src_workspace=src_ws,
+          temp_root=link_tmp,
+      )
+    self.assertTrue(res.ok, msg=res.error)
+    self.assertEqual(res.output, diff_bytes)
+
+  def test_run_rejects_out_arg_path_traversal(self):
+    """Verifies CloudRunLauncher.run rejects /out/... traversal when rewriting args."""
+    mock_client = MagicMock()
+    launcher = CloudRunLauncher(
+        client=mock_client,
+        workspace_dir="/configured/ws",
+        out_dir="/configured/out",
+    )
+    with self.assertRaises(LauncherError) as ctx:
+      launcher.run("verify", ["--finding", "/out/../secret.sarif", "--out", "/out"])
+    self.assertIn("validation failed", str(ctx.exception).lower())
+    mock_client.run.assert_not_called()
+
+
 if __name__ == "__main__":
   unittest.main()

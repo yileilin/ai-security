@@ -462,6 +462,88 @@ class TestValidators(unittest.TestCase):
         )
 
 
+class TestContainedPathHelpers(unittest.TestCase):
+  """Tests resolve_contained_path, write_contained_bytes, and read_contained_bytes."""
+
+  def test_rejects_traversal_absolute_and_malformed_paths(self):
+    import tempfile  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as tmp:
+      bad_paths = (
+          "",
+          "   ",
+          ".",
+          "..",
+          "../escape.txt",
+          "sub/../../escape.txt",
+          "./finding.sarif",
+          "sub//finding.sarif",
+          "sub/",
+          "/etc/passwd",
+          "sub\\..\\escape.txt",
+          "C:evil.txt",
+          "bad\x00nul.sarif",
+      )
+      for bad in bad_paths:
+        with self.subTest(bad=bad):
+          with self.assertRaises(validators.ValidationError):
+            validators.resolve_contained_path(tmp, bad)
+
+  def test_write_and_read_valid_nested_path_under_symlinked_base(self):
+    import os  # pylint: disable=g-import-not-at-top
+    import tempfile  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as tmp:
+      real_base = os.path.join(tmp, "real_out")
+      os.makedirs(real_base)
+      link_base = os.path.join(tmp, "link_out")
+      os.symlink(real_base, link_base)
+
+      written = validators.write_contained_bytes(
+          link_base, "nested/finding-001.sarif", b'{"ok": true}'
+      )
+      self.assertTrue(written.is_file())
+      self.assertEqual(
+          validators.read_contained_bytes(
+              link_base, "nested/finding-001.sarif"
+          ),
+          b'{"ok": true}',
+      )
+      self.assertIsNone(
+          validators.read_contained_bytes(link_base, "nested/missing.sarif")
+      )
+
+  def test_rejects_leaf_and_intermediate_symlinks(self):
+    import os  # pylint: disable=g-import-not-at-top
+    import tempfile  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as tmp:
+      out_dir = os.path.join(tmp, "out")
+      outside_dir = os.path.join(tmp, "outside")
+      os.makedirs(out_dir)
+      os.makedirs(outside_dir)
+      outside_file = os.path.join(outside_dir, "secret.txt")
+      with open(outside_file, "wb") as f:
+        f.write(b"TOP_SECRET")
+
+      os.symlink(outside_file, os.path.join(out_dir, "leaf_link.diff"))
+      os.symlink(outside_dir, os.path.join(out_dir, "dir_link"))
+
+      with self.assertRaises(validators.ValidationError):
+        validators.read_contained_bytes(out_dir, "leaf_link.diff")
+      with self.assertRaises(validators.ValidationError):
+        validators.write_contained_bytes(out_dir, "leaf_link.diff", b"overwrite")
+      with self.assertRaises(validators.ValidationError):
+        validators.read_contained_bytes(out_dir, "dir_link/secret.txt")
+      with self.assertRaises(validators.ValidationError):
+        validators.write_contained_bytes(
+            out_dir, "dir_link/escaped.txt", b"escape"
+        )
+      # Outside file must remain untouched
+      with open(outside_file, "rb") as f:
+        self.assertEqual(f.read(), b"TOP_SECRET")
+
+
 if __name__ == "__main__":
   unittest.main()
 

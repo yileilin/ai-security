@@ -70,7 +70,12 @@ from launcher.cache.archive import (
     _check_symlink_and_device_boundaries,
     _generate_git_config_allowlist,
 )
-from launcher.validators import ValidationError
+from launcher.validators import (
+    ValidationError,
+    read_contained_bytes,
+    resolve_contained_path,
+    write_contained_bytes,
+)
 
 logger = logging.getLogger("codemender-github-actions")
 
@@ -678,11 +683,27 @@ class LocalDockerLauncher(Launcher):
         make_world_writable(workspace_dir)
         os.makedirs(cm_home_dir, exist_ok=True)
         os.makedirs(out_dir, exist_ok=True)
+        out_dir_root = str(Path(out_dir).resolve())
         for rel_name, content in task.input_files.items():
-          target = os.path.join(out_dir, rel_name)
-          os.makedirs(os.path.dirname(target), exist_ok=True)
-          with open(target, "wb") as f:
-            f.write(content)
+          write_contained_bytes(
+              out_dir_root, rel_name, content, field_name="task.input_files"
+          )
+        if task.output_file:
+          resolve_contained_path(
+              out_dir_root, task.output_file, field_name="task.output_file"
+          )
+        for arg in task.args:
+          out_rel: Optional[str] = None
+          if arg.startswith("/out/"):
+            out_rel = arg[len("/out/") :]
+          elif arg.startswith("-") and "=" in arg:
+            _, val = arg.split("=", 1)
+            if val.startswith("/out/"):
+              out_rel = val[len("/out/") :]
+          if out_rel is not None:
+            resolve_contained_path(
+                out_dir_root, out_rel, field_name="task.args"
+            )
       except (OSError, ValidationError) as e:
         return ParallelResult(
             key=task.key, error=f"Could not stage task folder: {e}"
@@ -696,7 +717,7 @@ class LocalDockerLauncher(Launcher):
         child = self.with_dirs(
             workspace_dir=workspace_dir,
             cm_home_dir=cm_home_dir,
-            out_dir=out_dir,
+            out_dir=out_dir_root,
             timeout_seconds=timeout_seconds,
         )
 
@@ -710,18 +731,26 @@ class LocalDockerLauncher(Launcher):
       log_text = _read_text(log_path)
       output = b""
       if task.output_file:
-        out_path = os.path.join(out_dir, task.output_file)
-        if os.path.isfile(out_path) and not os.path.islink(out_path):
-          try:
-            with open(out_path, "rb") as f:
-              output = f.read()
-          except OSError as e:
-            return ParallelResult(
-                key=task.key,
-                exit_code=run_res.exit_code,
-                log=log_text,
-                error=f"Could not read output file: {e}",
-            )
+        try:
+          read_data = read_contained_bytes(
+              out_dir_root, task.output_file, field_name="task.output_file"
+          )
+          if read_data is not None:
+            output = read_data
+        except ValidationError as e:
+          return ParallelResult(
+              key=task.key,
+              exit_code=run_res.exit_code,
+              log=log_text,
+              error=f"Unsafe output file path: {e}",
+          )
+        except OSError as e:
+          return ParallelResult(
+              key=task.key,
+              exit_code=run_res.exit_code,
+              log=log_text,
+              error=f"Could not read output file: {e}",
+          )
 
       error = ""
       if run_res.exit_code == 3:

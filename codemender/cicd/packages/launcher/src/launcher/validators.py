@@ -27,8 +27,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from collections.abc import Collection
+import errno
+import os
+from pathlib import Path
 from pathlib import PurePosixPath
 import re
+import stat
 from typing import Any
 import unicodedata
 
@@ -329,6 +333,182 @@ def check_safe_relative_key(value: Any, *, field_name: str) -> str:
         f"{field_name} must be a normalized relative POSIX key: {value!r}"
     )
   return value
+
+
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+def resolve_contained_path(
+    base_dir: Path | str,
+    rel_path: str,
+    *,
+    field_name: str = "path",
+) -> Path:
+  """Resolves `rel_path` strictly inside `base_dir`, rejecting traversal and symlinks.
+
+  Args:
+    base_dir: Root directory that MUST contain the resulting path.
+    rel_path: Relative POSIX path beneath `base_dir`.
+    field_name: Human-readable field name included in `ValidationError`.
+
+  Returns:
+    Canonical resolved `Path` strictly beneath `Path(base_dir).resolve()`.
+
+  Raises:
+    ValidationError: If `rel_path` is empty, absolute, contains NUL bytes,
+      backslashes, colons, empty/dot/parent segments (`.`, `..`), traverses or
+      targets any symbolic link beneath `base_dir`, or resolves outside
+      `base_dir`.
+  """
+  reason = non_empty_str_error(rel_path)
+  if reason is not None:
+    raise ValidationError(f"{field_name} {reason}: {rel_path!r}")
+  if "\\" in rel_path or rel_path.startswith("/") or os.path.isabs(rel_path):
+    raise ValidationError(
+        f"{field_name} must be a relative POSIX path inside {base_dir!s}:"
+        f" {rel_path!r}"
+    )
+  raw_parts = rel_path.split("/")
+  if not raw_parts or any(
+      part in ("", ".", "..") or ":" in part for part in raw_parts
+  ):
+    raise ValidationError(
+        f"{field_name} contains unsafe path segments: {rel_path!r}"
+    )
+  posix_path = PurePosixPath(rel_path)
+  if posix_path.is_absolute() or any(
+      part in (".", "..") for part in posix_path.parts
+  ):
+    raise ValidationError(
+        f"{field_name} must stay within {base_dir!s}: {rel_path!r}"
+    )
+
+  base_root = Path(base_dir).resolve()
+  current = base_root
+  for part in raw_parts:
+    current = current / part
+    if current.is_symlink():
+      raise ValidationError(
+          f"{field_name} must not traverse or target a symbolic link:"
+          f" {rel_path!r}"
+      )
+
+  try:
+    resolved = current.resolve()
+  except (OSError, RuntimeError) as exc:
+    raise ValidationError(
+        f"{field_name} could not be resolved safely: {rel_path!r}"
+    ) from exc
+
+  if resolved == base_root or not resolved.is_relative_to(base_root):
+    raise ValidationError(
+        f"{field_name} escapes allowed directory {base_root}: {rel_path!r}"
+    )
+  return resolved
+
+
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+def write_contained_bytes(
+    base_dir: Path | str,
+    rel_path: str,
+    data: bytes,
+    *,
+    field_name: str = "input_file",
+) -> Path:
+  """Writes `data` to `rel_path` strictly inside `base_dir` without following symlinks.
+
+  Args:
+    base_dir: Root directory that MUST contain the written file.
+    rel_path: Relative POSIX path beneath `base_dir`.
+    data: Raw file contents to write.
+    field_name: Human-readable field name included in `ValidationError`.
+
+  Returns:
+    Canonical resolved `Path` of the written file.
+
+  Raises:
+    ValidationError: If `rel_path` escapes `base_dir` or traverses/targets a
+      symbolic link.
+    OSError: If directory creation or file write fails.
+  """
+  target = resolve_contained_path(base_dir, rel_path, field_name=field_name)
+  os.makedirs(target.parent, exist_ok=True)
+  target = resolve_contained_path(base_dir, rel_path, field_name=field_name)
+  flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+  try:
+    fd = os.open(target, flags, 0o666)
+  except OSError as exc:
+    if exc.errno == errno.ELOOP:
+      raise ValidationError(
+          f"{field_name} must not target a symbolic link: {rel_path!r}"
+      ) from exc
+    raise
+  try:
+    fh = os.fdopen(fd, "wb")
+  except Exception:
+    os.close(fd)
+    raise
+  with fh:
+    fh.write(data)
+  return target
+
+
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+# Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+def read_contained_bytes(
+    base_dir: Path | str,
+    rel_path: str,
+    *,
+    field_name: str = "output_file",
+) -> bytes | None:
+  """Reads a regular file at `rel_path` strictly inside `base_dir` without following symlinks.
+
+  Args:
+    base_dir: Root directory that MUST contain the target file.
+    rel_path: Relative POSIX path beneath `base_dir`.
+    field_name: Human-readable field name included in `ValidationError`.
+
+  Returns:
+    File bytes when a regular file exists at `rel_path`, or `None` when the
+    file does not exist or is not a regular file (e.g. a directory).
+
+  Raises:
+    ValidationError: If `rel_path` escapes `base_dir`, traverses a symbolic
+      link, or targets a symbolic link.
+    OSError: If reading an existing regular file fails.
+  """
+  target = resolve_contained_path(base_dir, rel_path, field_name=field_name)
+  try:
+    st = os.lstat(target)
+  except FileNotFoundError:
+    return None
+  if stat.S_ISLNK(st.st_mode):
+    raise ValidationError(
+        f"{field_name} must not target a symbolic link: {rel_path!r}"
+    )
+  if not stat.S_ISREG(st.st_mode):
+    return None
+  flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+  try:
+    fd = os.open(target, flags)
+  except FileNotFoundError:
+    return None
+  except OSError as exc:
+    if exc.errno == errno.ELOOP:
+      raise ValidationError(
+          f"{field_name} must not target a symbolic link: {rel_path!r}"
+      ) from exc
+    raise
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      os.close(fd)
+      return None
+    fh = os.fdopen(fd, "rb")
+  except Exception:
+    os.close(fd)
+    raise
+  with fh:
+    return fh.read()
 
 
 def validate_finding_key(

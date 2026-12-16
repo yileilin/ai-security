@@ -1862,6 +1862,165 @@ class TestLocalDockerRunIsolatedHardening(unittest.TestCase):
             msg=f"README.md missing for {candidate!r}",
         )
 
+  def test_run_isolated_rejects_input_output_and_arg_path_traversal(self):
+    launcher = LocalDockerLauncher(image="cm:test")
+    with tempfile.TemporaryDirectory() as tmp:
+      ws = os.path.join(tmp, "ws")
+      os.makedirs(ws)
+      bad_tasks = [
+          ParallelTask(
+              key="bad-in-rel",
+              command="fix",
+              input_files={"../escaped.sarif": b"pwn"},
+          ),
+          ParallelTask(
+              key="bad-in-abs",
+              command="fix",
+              input_files={os.path.join(tmp, "abs.sarif"): b"pwn"},
+          ),
+          ParallelTask(
+              key="bad-in-backslash",
+              command="fix",
+              input_files={"sub\\..\\escaped.sarif": b"pwn"},
+          ),
+          ParallelTask(
+              key="bad-out-rel",
+              command="fix",
+              output_file="../secret.diff",
+          ),
+          ParallelTask(
+              key="bad-out-abs",
+              command="fix",
+              output_file="/etc/passwd",
+          ),
+          ParallelTask(
+              key="bad-arg-rel",
+              command="fix",
+              args=["--finding", "/out/../secret.sarif"],
+          ),
+          ParallelTask(
+              key="bad-arg-eq-rel",
+              command="fix",
+              args=["--finding=/out/../secret.sarif"],
+          ),
+      ]
+      with patch("launcher.local.local_docker.subprocess.run") as mock_run:
+        for task in bad_tasks:
+          with self.subTest(task_key=task.key):
+            res = launcher.run_isolated(
+                task, src_workspace=ws, temp_root=tmp
+            )
+            self.assertFalse(res.ok)
+            self.assertIn("Could not stage task folder", res.error)
+        mock_run.assert_not_called()
+      self.assertFalse(os.path.exists(os.path.join(tmp, "abs.sarif")))
+
+  def test_run_isolated_rejects_output_symlink_and_symlinked_parent(self):
+    launcher = LocalDockerLauncher(image="cm:test")
+    with tempfile.TemporaryDirectory() as tmp:
+      ws = os.path.join(tmp, "ws")
+      outside_dir = os.path.join(tmp, "outside")
+      os.makedirs(ws)
+      os.makedirs(outside_dir)
+      secret_file = os.path.join(outside_dir, "secret.diff")
+      with open(secret_file, "wb") as f:
+        f.write(b"TOP_SECRET")
+
+      def _plant_leaf_symlink(argv, **kwargs):
+        del kwargs
+        for flag in argv:
+          if flag.endswith(":/out"):
+            out_dir = flag[: -len(":/out")]
+            os.symlink(secret_file, os.path.join(out_dir, "finding.diff"))
+        return MagicMock(returncode=0, stdout=b"")
+
+      with patch(
+          "launcher.local.local_docker.subprocess.run",
+          side_effect=_plant_leaf_symlink,
+      ):
+        res_leaf = launcher.run_isolated(
+            ParallelTask(
+                key="leaf-sym",
+                command="fix",
+                args=["--out", "/out"],
+                output_file="finding.diff",
+            ),
+            src_workspace=ws,
+            temp_root=tmp,
+        )
+      self.assertFalse(res_leaf.ok)
+      self.assertEqual(res_leaf.output, b"")
+      self.assertIn("Unsafe output file path", res_leaf.error)
+
+      def _plant_parent_symlink(argv, **kwargs):
+        del kwargs
+        for flag in argv:
+          if flag.endswith(":/out"):
+            out_dir = flag[: -len(":/out")]
+            os.symlink(outside_dir, os.path.join(out_dir, "sub"))
+        return MagicMock(returncode=0, stdout=b"")
+
+      with patch(
+          "launcher.local.local_docker.subprocess.run",
+          side_effect=_plant_parent_symlink,
+      ):
+        res_parent = launcher.run_isolated(
+            ParallelTask(
+                key="parent-sym",
+                command="fix",
+                args=["--out", "/out"],
+                output_file="sub/secret.diff",
+            ),
+            src_workspace=ws,
+            temp_root=tmp,
+        )
+      self.assertFalse(res_parent.ok)
+      self.assertEqual(res_parent.output, b"")
+      self.assertIn("Unsafe output file path", res_parent.error)
+
+  def test_run_isolated_succeeds_under_symlinked_temp_root(self):
+    launcher = LocalDockerLauncher(image="cm:test")
+    diff_bytes = b"--- a/f.py\n+++ b/f.py\n"
+
+    def _write_nested_output(argv, **kwargs):
+      del kwargs
+      for flag in argv:
+        if flag.endswith(":/out"):
+          out_dir = flag[: -len(":/out")]
+          self.assertTrue(
+              os.path.isfile(os.path.join(out_dir, "in", "f.sarif"))
+          )
+          os.makedirs(os.path.join(out_dir, "nested"), exist_ok=True)
+          with open(os.path.join(out_dir, "nested", "out.diff"), "wb") as f:
+            f.write(diff_bytes)
+      return MagicMock(returncode=0, stdout=b"")
+
+    with tempfile.TemporaryDirectory() as tmp:
+      ws = os.path.join(tmp, "ws")
+      real_tmp = os.path.join(tmp, "real_tmp")
+      link_tmp = os.path.join(tmp, "link_tmp")
+      os.makedirs(ws)
+      os.makedirs(real_tmp)
+      os.symlink(real_tmp, link_tmp)
+
+      with patch(
+          "launcher.local.local_docker.subprocess.run",
+          side_effect=_write_nested_output,
+      ):
+        res = launcher.run_isolated(
+            ParallelTask(
+                key="ok-symlink-root",
+                command="fix",
+                args=["--finding", "/out/in/f.sarif", "--out", "/out"],
+                input_files={"in/f.sarif": b"{}"},
+                output_file="nested/out.diff",
+            ),
+            src_workspace=ws,
+            temp_root=link_tmp,
+        )
+    self.assertTrue(res.ok, msg=res.error)
+    self.assertEqual(res.output, diff_bytes)
+
 
 if __name__ == "__main__":
   unittest.main()

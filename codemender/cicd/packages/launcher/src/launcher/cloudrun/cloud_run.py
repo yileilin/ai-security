@@ -24,6 +24,7 @@ from collections.abc import Sequence
 import json
 import logging
 import os
+from pathlib import Path
 import shutil
 import tempfile
 import threading
@@ -46,7 +47,12 @@ from launcher.cloudrun.client import (
     CloudRunTimeoutError,
     ExecutionReceipt,
 )
-from launcher.validators import ValidationError
+from launcher.validators import (
+    ValidationError,
+    read_contained_bytes,
+    resolve_contained_path,
+    write_contained_bytes,
+)
 
 __all__ = [
     "CloudRunClient",
@@ -60,20 +66,52 @@ __all__ = [
 logger = logging.getLogger("codemender-github-actions")
 
 
-def _read_bytes(path: str) -> bytes:
-  try:
-    with open(path, "rb") as f:
-      return f.read()
-  except OSError:
-    return b""
-
-
 def _read_text(path: str) -> str:
   try:
+    if os.path.islink(path):
+      return ""
     with open(path, "r", encoding="utf-8", errors="replace") as f:
       return f.read()
   except OSError:
     return ""
+
+
+def _rewrite_container_arg(
+    arg: str,
+    *,
+    ws_dir: str,
+    out_dir: str,
+    field_name: str,
+) -> str:
+  """Rewrites `/workspace` and `/out[/...]` args while enforcing containment."""
+  if arg == "/workspace" and ws_dir:
+    return ws_dir
+  if arg == "/out" and out_dir:
+    return out_dir
+  if arg.startswith("/out/"):
+    rel_path = arg[len("/out/") :]
+    if out_dir:
+      return str(
+          resolve_contained_path(out_dir, rel_path, field_name=field_name)
+      )
+    resolve_contained_path("/out", rel_path, field_name=field_name)
+    return arg
+  if arg.startswith("-") and "=" in arg:
+    flag, val = arg.split("=", 1)
+    if val == "/workspace" and ws_dir:
+      return f"{flag}={ws_dir}"
+    if val == "/out" and out_dir:
+      return f"{flag}={out_dir}"
+    if val.startswith("/out/"):
+      rel_path = val[len("/out/") :]
+      if out_dir:
+        resolved = resolve_contained_path(
+            out_dir, rel_path, field_name=field_name
+        )
+        return f"{flag}={resolved}"
+      resolve_contained_path("/out", rel_path, field_name=field_name)
+      return arg
+  return arg
 
 
 # Governing: docs/openspec/specs/tech/components/timeouts/spec.md#req-0002
@@ -235,22 +273,30 @@ class CloudRunLauncher(Launcher):
     try:
       out_dir = os.path.join(folder, "out")
       os.makedirs(out_dir, exist_ok=True)
-      for name, data in task.input_files.items():
-        path = os.path.join(out_dir, name)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-          f.write(data)
+      out_dir_root = str(Path(out_dir).resolve())
+      try:
+        for name, data in task.input_files.items():
+          write_contained_bytes(
+              out_dir_root, name, data, field_name="task.input_files"
+          )
+        if task.output_file:
+          resolve_contained_path(
+              out_dir_root, task.output_file, field_name="task.output_file"
+          )
 
-      rewritten_args = []
-      for arg in task.args:
-        if arg == "/workspace":
-          rewritten_args.append(src_workspace)
-        elif arg == "/out":
-          rewritten_args.append(out_dir)
-        elif arg.startswith("/out/"):
-          rewritten_args.append(os.path.join(out_dir, arg[len("/out/") :]))
-        else:
-          rewritten_args.append(arg)
+        rewritten_args = [
+            _rewrite_container_arg(
+                arg,
+                ws_dir=src_workspace,
+                out_dir=out_dir_root,
+                field_name="task.args",
+            )
+            for arg in task.args
+        ]
+      except (OSError, ValidationError) as e:
+        return ParallelResult(
+            key=task.key, error=f"Could not stage task folder: {e}"
+        )
 
       try:
         receipt = self.client.run(
@@ -265,7 +311,7 @@ class CloudRunLauncher(Launcher):
         return ParallelResult(
             key=task.key,
             exit_code=None,
-            log=_read_text(os.path.join(out_dir, "runner.log")),
+            log=_read_text(os.path.join(out_dir_root, "runner.log")),
             error=str(e),
         )
 
@@ -283,10 +329,29 @@ class CloudRunLauncher(Launcher):
       else:
         exit_code = 0
 
-      log_text = _read_text(os.path.join(out_dir, "runner.log"))
+      log_text = _read_text(os.path.join(out_dir_root, "runner.log"))
       output = b""
       if task.output_file:
-        output = _read_bytes(os.path.join(out_dir, task.output_file))
+        try:
+          read_data = read_contained_bytes(
+              out_dir_root, task.output_file, field_name="task.output_file"
+          )
+          if read_data is not None:
+            output = read_data
+        except ValidationError as e:
+          return ParallelResult(
+              key=task.key,
+              exit_code=exit_code,
+              log=log_text,
+              error=f"Unsafe output file path: {e}",
+          )
+        except OSError as e:
+          return ParallelResult(
+              key=task.key,
+              exit_code=exit_code,
+              log=log_text,
+              error=f"Could not read output file: {e}",
+          )
       if not output:
         raw_stdout = getattr(receipt, "stdout", None)
         if isinstance(raw_stdout, bytes) and raw_stdout:
@@ -345,16 +410,18 @@ class CloudRunLauncher(Launcher):
     )
     out_dir = cfg_out.strip() if isinstance(cfg_out, str) else ""
 
-    rewritten_args = []
-    for arg in args:
-      if arg == "/workspace" and ws_dir:
-        rewritten_args.append(ws_dir)
-      elif arg == "/out" and out_dir:
-        rewritten_args.append(out_dir)
-      elif arg.startswith("/out/") and out_dir:
-        rewritten_args.append(os.path.join(out_dir, arg[len("/out/") :]))
-      else:
-        rewritten_args.append(arg)
+    try:
+      rewritten_args = [
+          _rewrite_container_arg(
+              arg,
+              ws_dir=ws_dir,
+              out_dir=out_dir,
+              field_name="args",
+          )
+          for arg in args
+      ]
+    except ValidationError as e:
+      raise LauncherError(f"Cloud Run validation failed: {e}") from e
 
     logger.info(
         "Executing Cloud Run task in-process: command=%s args=%s",

@@ -54,7 +54,7 @@ from launcher.cache.archive import (
     create_repo_archive_excluding_sensitive_files,
     safe_git_run,
 )
-from launcher.validators import ValidationError
+from launcher.validators import ValidationError, resolve_contained_path
 
 logger = logging.getLogger("codemender-github-actions")
 
@@ -686,8 +686,16 @@ class CloudRunClient:
       out_dir = self.config.out_dir or os.environ.get("CODEMENDER_OUT_DIR", "").strip()
 
     raw_finding = _parse_cli_arg(args, "--finding", "")
-    if raw_finding.startswith("/out/") and out_dir:
-      raw_finding = os.path.join(out_dir, raw_finding[len("/out/") :])
+    if raw_finding.startswith("/out/"):
+      rel_finding = raw_finding[len("/out/") :]
+      if out_dir:
+        raw_finding = str(
+            resolve_contained_path(
+                out_dir, rel_finding, field_name="--finding"
+            )
+        )
+      else:
+        resolve_contained_path("/out", rel_finding, field_name="--finding")
 
     run_id = self.config.run_id or os.environ.get("GITHUB_RUN_ID", "manual")
     attempt = self.config.run_attempt or os.environ.get("GITHUB_RUN_ATTEMPT", "1")

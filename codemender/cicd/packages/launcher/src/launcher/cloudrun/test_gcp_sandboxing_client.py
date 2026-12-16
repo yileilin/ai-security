@@ -926,6 +926,49 @@ class TestCloudRunClient(unittest.TestCase):
         rec_no_out = ExecutionReceipt(artifacts={"sarif": outside_secret})
         self.assertEqual(rec_no_out.stdout, b"")
 
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0004
+  # Governing: docs/openspec/specs/tech/components/launcher/spec.md#req-0007
+  @patch("launcher.cloudrun.client.subprocess.Popen")
+  @patch("launcher.cloudrun.client._package_workspace")
+  @patch("launcher.cloudrun.client._gcloud_transfer")
+  def test_run_rejects_out_finding_path_traversal_and_symlink(
+      self, mock_transfer, mock_package, mock_popen
+  ):
+    from launcher.validators import ValidationError  # pylint: disable=g-import-not-at-top
+
+    with tempfile.TemporaryDirectory() as tmp:
+      ws_dir = os.path.join(tmp, "ws")
+      out_dir = os.path.join(tmp, "out")
+      os.makedirs(ws_dir)
+      os.makedirs(out_dir)
+      secret_path = os.path.join(tmp, "secret.sarif")
+      with open(secret_path, "wb") as f:
+        f.write(b"TOP_SECRET")
+      os.symlink(secret_path, os.path.join(out_dir, "link.sarif"))
+
+      cfg = CloudRunConfig(
+          project="test-proj",
+          bucket="test-bucket",
+          job_name="codemender-runner",
+          region="us-central1",
+          workspace_dir=ws_dir,
+          out_dir=out_dir,
+      )
+      client = CloudRunClient(cfg)
+
+      for bad_args in (
+          ["--repo", "/workspace", "--finding", "/out/../secret.sarif", "--out", "/out"],
+          ["--repo", "/workspace", "--finding=/out/../secret.sarif", "--out", "/out"],
+          ["--repo", "/workspace", "--finding", "/out/link.sarif", "--out", "/out"],
+      ):
+        with self.subTest(bad_args=bad_args):
+          with self.assertRaises(ValidationError):
+            client.run("fix", bad_args)
+
+      mock_package.assert_not_called()
+      mock_transfer.assert_not_called()
+      mock_popen.assert_not_called()
+
 
 class TestPackageWorkspace(unittest.TestCase):
 
